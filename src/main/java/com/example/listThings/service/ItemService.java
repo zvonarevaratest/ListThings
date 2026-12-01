@@ -99,15 +99,47 @@ public class ItemService {
     public void update(long id, String nameValue, List<String> categoryIdValues) {
         String name = validatedName(nameValue);
         Set<Long> categoryIds = validatedCategoryIds(categoryIdValues);
+
+        var item = itemRepository.findById(id)
+                .orElseThrow(() -> new ServiceException(
+                        ServiceException.Kind.NOT_FOUND,
+                        "Вещь уже удалена или не существует."
+                ));
+
+        item.setName(name);
+
         try {
-            requireItem(jdbc.update("UPDATE items SET name = ? WHERE id = ?", name, id));
-        } catch (DuplicateKeyException exception) {
-            throw duplicateName(exception);
+            itemRepository.flush();
+        } catch (DataIntegrityViolationException exception) {
+            throw new ServiceException(
+                    ServiceException.Kind.DUPLICATE_NAME,
+                    "Вещь с таким названием уже существует.",
+                    exception
+            );
         }
-        // Name-only requests retain existing links. An empty array clears them.
+
         if (categoryIdValues != null) {
-            jdbc.update("DELETE FROM item_categories WHERE item_id = ?", id);
-            insertCategoryLinks(id, categoryIds);
+            var categories = categoryRepository.findAllById(categoryIds);
+
+            if (categories.size() != categoryIds.size()) {
+                throw new ServiceException(
+                        ServiceException.Kind.INVALID_INPUT,
+                        "Одна из выбранных категорий больше не существует."
+                );
+            }
+
+            item.getCategories().clear();
+            item.getCategories().addAll(categories);
+
+            try {
+                itemRepository.flush();
+            } catch (DataIntegrityViolationException exception) {
+                throw new ServiceException(
+                        ServiceException.Kind.INVALID_INPUT,
+                        "Одна из выбранных категорий больше не существует.",
+                        exception
+                );
+            }
         }
     }
 
