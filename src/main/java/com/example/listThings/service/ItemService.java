@@ -15,39 +15,39 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import com.example.listThings.repository.ItemRepository;
 
 @Service
 public class ItemService {
 
     private final JdbcTemplate jdbc;
+    private final ItemRepository itemRepository;
 
-    public ItemService(JdbcTemplate jdbc) {
+    public ItemService(
+            JdbcTemplate jdbc,
+            ItemRepository itemRepository
+    ) {
         this.jdbc = jdbc;
+        this.itemRepository = itemRepository;
     }
 
+    @Transactional(readOnly = true)
     public List<Item> items() {
-        return jdbc.query("""
-                SELECT i.id AS item_id, i.name AS item_name,
-                       c.id AS category_id, c.name AS category_name
-                FROM items i
-                LEFT JOIN item_categories ic ON ic.item_id = i.id
-                LEFT JOIN categories c ON c.id = ic.category_id
-                ORDER BY i.name, i.id, c.name
-                """, rs -> {
-            Map<Long, Item> items = new LinkedHashMap<>();
-            while (rs.next()) {
-                long itemId = rs.getLong("item_id");
-                String itemName = rs.getString("item_name");
-                Item item = items.computeIfAbsent(itemId,
-                        id -> new Item(Long.toString(id), itemName, new ArrayList<>()));
-
-                String categoryId = rs.getString("category_id");
-                if (categoryId != null) {
-                    item.categories().add(new Category(categoryId, rs.getString("category_name")));
-                }
-            }
-            return new ArrayList<>(items.values());
-        });
+        return itemRepository.findAllWithCategories()
+                .stream()
+                .map(item -> new Item(
+                        item.getId().toString(),
+                        item.getName(),
+                        item.getCategories().stream()
+                                .sorted(java.util.Comparator.comparing(
+                                        category -> category.getName()))
+                                .map(category -> new Category(
+                                        category.getId().toString(),
+                                        category.getName()
+                                ))
+                                .toList()
+                ))
+                .toList();
     }
 
     @Transactional
