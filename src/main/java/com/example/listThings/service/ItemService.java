@@ -6,6 +6,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import com.example.listThings.repository.CategoryRepository;
 
 import java.sql.Statement;
 import java.util.ArrayList;
@@ -22,13 +23,16 @@ public class ItemService {
 
     private final JdbcTemplate jdbc;
     private final ItemRepository itemRepository;
+    private final CategoryRepository categoryRepository;
 
     public ItemService(
             JdbcTemplate jdbc,
-            ItemRepository itemRepository
+            ItemRepository itemRepository,
+            CategoryRepository categoryRepository
     ) {
         this.jdbc = jdbc;
         this.itemRepository = itemRepository;
+        this.categoryRepository = categoryRepository;
     }
 
     @Transactional(readOnly = true)
@@ -55,23 +59,42 @@ public class ItemService {
         String name = validatedName(nameValue);
         Set<Long> categoryIds = validatedCategoryIds(categoryIdValues);
 
-        var key = new GeneratedKeyHolder();
-        try {
-            jdbc.update(connection -> {
-                var statement = connection.prepareStatement(
-                        "INSERT INTO items (name) VALUES (?)", Statement.RETURN_GENERATED_KEYS);
-                statement.setString(1, name);
-                return statement;
-            }, key);
-        } catch (DuplicateKeyException exception) {
-            throw duplicateName(exception);
+        var categories = categoryRepository.findAllById(categoryIds);
+
+        if (categories.size() != categoryIds.size()) {
+            throw new ServiceException(
+                    ServiceException.Kind.INVALID_INPUT,
+                    "Одна из выбранных категорий больше не существует."
+            );
         }
 
-        long itemId = key.getKey().longValue();
-        insertCategoryLinks(itemId, categoryIds);
-        return itemId;
-    }
+        var item = new com.example.listThings.entity.Item();
+        item.setName(name);
 
+        try {
+            itemRepository.saveAndFlush(item);
+        } catch (DataIntegrityViolationException exception) {
+            throw new ServiceException(
+                    ServiceException.Kind.DUPLICATE_NAME,
+                    "Вещь с таким названием уже существует.",
+                    exception
+            );
+        }
+
+        item.getCategories().addAll(categories);
+
+        try {
+            itemRepository.flush();
+        } catch (DataIntegrityViolationException exception) {
+            throw new ServiceException(
+                    ServiceException.Kind.INVALID_INPUT,
+                    "Одна из выбранных категорий больше не существует.",
+                    exception
+            );
+        }
+
+        return item.getId();
+    }
     @Transactional
     public void update(long id, String nameValue, List<String> categoryIdValues) {
         String name = validatedName(nameValue);
