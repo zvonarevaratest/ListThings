@@ -346,14 +346,26 @@ class AdminControllerTests {
     }
 
     @Test
-    void deletesOnlyTheItemThroughTheCascadingForeignKey() throws Exception {
-        String sql = "DELETE FROM items WHERE id = ?";
-        when(jdbc.update(sql, 42L)).thenReturn(1);
+    void deletesOnlyTheItem() throws Exception {
+        Item item = new Item();
+        item.setId(42L);
+        item.setName("Umbrella");
 
-        mvc.perform(delete(ITEMS + "/42")).andExpect(status().isNoContent());
+        Category category = new Category();
+        category.setId(2L);
+        item.getCategories().add(category);
 
-        verify(jdbc).update(sql, 42L);
-        verifyNoMoreInteractions(jdbc);
+        when(itemRepository.findById(42L))
+                .thenReturn(Optional.of(item));
+
+        mvc.perform(delete(ITEMS + "/42"))
+                .andExpect(status().isNoContent());
+
+        verify(itemRepository).findById(42L);
+        verify(itemRepository).delete(item);
+        verifyNoInteractions(categoryRepository);
+        verifyNoInteractions(jdbc);
+        verify(transactions).commit(transaction);
     }
 
     @ParameterizedTest

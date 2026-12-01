@@ -143,9 +143,15 @@ public class ItemService {
         }
     }
 
+    @Transactional
     public void delete(long id) {
-        // The foreign key deletes item_categories rows in the same statement.
-        requireItem(jdbc.update("DELETE FROM items WHERE id = ?", id));
+        var item = itemRepository.findById(id)
+                .orElseThrow(() -> new ServiceException(
+                        ServiceException.Kind.NOT_FOUND,
+                        "Вещь уже удалена или не существует."
+                ));
+
+        itemRepository.delete(item);
     }
 
     public List<PackingItem> packingItems(List<Long> categoryIds) {
