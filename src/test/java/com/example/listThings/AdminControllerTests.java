@@ -14,7 +14,6 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.MediaType;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -24,6 +23,8 @@ import org.springframework.transaction.support.SimpleTransactionStatus;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import com.example.listThings.entity.CategoryType;
+import com.example.listThings.service.ItemService;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
@@ -36,15 +37,12 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 class AdminControllerTests {
 
     private static final String ITEMS = "/api/admin/items";
-    private static final String INSERT_LINK = "INSERT INTO item_categories (item_id, category_id) VALUES (?, ?)";
-    private static final String UPDATE_NAME = "UPDATE items SET name = ? WHERE id = ?";
-    private static final String DELETE_LINKS = "DELETE FROM item_categories WHERE item_id = ?";
 
     @Autowired
     private MockMvc mvc;
 
-    @MockitoBean
-    private JdbcTemplate jdbc;
+    @Autowired
+    private ItemService itemService;
 
     @MockitoBean
     private ItemRepository itemRepository;
@@ -97,7 +95,6 @@ class AdminControllerTests {
         );
 
         verify(itemRepository).flush();
-        verifyNoInteractions(jdbc);
         verify(transactions).commit(transaction);
     }
 
@@ -117,7 +114,6 @@ class AdminControllerTests {
                 .andExpect(status().isCreated());
 
         verify(itemRepository).saveAndFlush(any(Item.class));
-        verifyNoInteractions(jdbc);
         verify(transactions).commit(transaction);
     }
 
@@ -133,7 +129,7 @@ class AdminControllerTests {
         mvc.perform(put(ITEMS + "/42").contentType(MediaType.APPLICATION_JSON).content(body))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.detail").value("Введите название вещи."));
-        verifyNoInteractions(jdbc);
+        verifyNoInteractions(itemRepository, categoryRepository);
     }
 
     @Test
@@ -142,7 +138,7 @@ class AdminControllerTests {
                         .content("{\"name\":\"" + "a".repeat(256) + "\"}"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.detail").value("Название должно содержать не более 255 символов."));
-        verifyNoInteractions(jdbc);
+        verifyNoInteractions(itemRepository, categoryRepository);
     }
 
     @Test
@@ -153,7 +149,7 @@ class AdminControllerTests {
                                 """))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.detail").value("Указана недопустимая категория."));
-        verifyNoInteractions(jdbc);
+        verifyNoInteractions(itemRepository, categoryRepository);
     }
 
     @Test
@@ -187,7 +183,6 @@ class AdminControllerTests {
 
         verify(itemRepository).saveAndFlush(any(Item.class));
         verify(itemRepository).flush();
-        verifyNoInteractions(jdbc);
         verify(transactions).rollback(transaction);
     }
 
@@ -241,7 +236,6 @@ class AdminControllerTests {
 
         verify(itemRepository).flush();
         verifyNoInteractions(categoryRepository);
-        verifyNoInteractions(jdbc);
         verify(transactions).commit(transaction);
     }
 
@@ -278,7 +272,6 @@ class AdminControllerTests {
 
         verify(categoryRepository).findAllById(Set.of(2L, 7L));
         verify(itemRepository, org.mockito.Mockito.times(2)).flush();
-        verifyNoInteractions(jdbc);
         verify(transactions).commit(transaction);
     }
 
@@ -308,7 +301,6 @@ class AdminControllerTests {
         assertEquals(Set.of(), item.getCategories());
 
         verify(itemRepository, org.mockito.Mockito.times(2)).flush();
-        verifyNoInteractions(jdbc);
         verify(transactions).commit(transaction);
     }
 
@@ -341,7 +333,6 @@ class AdminControllerTests {
         assertEquals(Set.of(oldCategory), item.getCategories());
 
         verify(itemRepository).flush();
-        verifyNoInteractions(jdbc);
         verify(transactions).rollback(transaction);
     }
 
@@ -364,7 +355,6 @@ class AdminControllerTests {
         verify(itemRepository).findById(42L);
         verify(itemRepository).delete(item);
         verifyNoInteractions(categoryRepository);
-        verifyNoInteractions(jdbc);
         verify(transactions).commit(transaction);
     }
 
@@ -378,5 +368,69 @@ class AdminControllerTests {
         mvc.perform(request)
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.detail").value("Вещь уже удалена или не существует."));
+    }
+
+    @Test
+    void returnsUniversalItemsWhenCategoryIdsAreNull() {
+        Item item = new Item();
+        item.setId(42L);
+        item.setName("Umbrella");
+
+        when(itemRepository.findItemsByCategoryType(CategoryType.UNIVERSAL))
+                .thenReturn(List.of(item));
+
+        var result = itemService.packingItems(null);
+
+        assertEquals(1, result.size());
+        assertEquals(42L, result.getFirst().id());
+        assertEquals("Umbrella", result.getFirst().name());
+
+        verify(itemRepository)
+                .findItemsByCategoryType(CategoryType.UNIVERSAL);
+    }
+    @Test
+    void returnsUniversalItemsWhenCategoryIdsAreEmpty() {
+        Item item = new Item();
+        item.setId(42L);
+        item.setName("Umbrella");
+
+        when(itemRepository.findItemsByCategoryType(CategoryType.UNIVERSAL))
+                .thenReturn(List.of(item));
+
+        var result = itemService.packingItems(List.of());
+
+        assertEquals(1, result.size());
+        assertEquals(42L, result.getFirst().id());
+        assertEquals("Umbrella", result.getFirst().name());
+
+        verify(itemRepository)
+                .findItemsByCategoryType(CategoryType.UNIVERSAL);
+    }
+    @Test
+    void returnsPackingItemsWhenCategoriesAreSelected() {
+        Item first = new Item();
+        first.setId(42L);
+        first.setName("Passport");
+
+        Item second = new Item();
+        second.setId(43L);
+        second.setName("Travel adapter");
+
+        when(itemRepository.findPackingItems(
+                CategoryType.UNIVERSAL, List.of(2L, 7L)))
+                .thenReturn(List.of(first, second));
+
+        var result = itemService.packingItems(List.of(2L, 7L));
+
+        assertEquals(2, result.size());
+        assertEquals(42L, result.get(0).id());
+        assertEquals("Passport", result.get(0).name());
+        assertEquals(43L, result.get(1).id());
+        assertEquals("Travel adapter", result.get(1).name());
+
+        verify(itemRepository)
+                .findPackingItems(CategoryType.UNIVERSAL, List.of(2L, 7L));
+
+        verifyNoMoreInteractions(itemRepository);
     }
 }
