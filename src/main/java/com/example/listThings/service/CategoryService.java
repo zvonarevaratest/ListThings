@@ -1,36 +1,42 @@
 package com.example.listThings.service;
 
+import com.example.listThings.entity.CategoryType;
+import com.example.listThings.repository.CategoryRepository;
+import com.example.listThings.repository.ItemRepository;
 import org.springframework.dao.DataIntegrityViolationException;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.sql.Statement;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+
 
 @Service
 public class CategoryService {
 
     private static final String INSERT_CATEGORY = "INSERT INTO categories (name, category_type) VALUES (?, ?)";
 
-    private final JdbcTemplate jdbc;
+    private final CategoryRepository categoryRepository;
+    private final ItemRepository itemRepository;
 
-    public CategoryService(JdbcTemplate jdbc) {
-        this.jdbc = jdbc;
+    public CategoryService(CategoryRepository categoryRepository,
+                           ItemRepository itemRepository) {
+        this.categoryRepository = categoryRepository;
+        this.itemRepository = itemRepository;
     }
 
+    @Transactional(readOnly = true)
     public List<Category> categories() {
-        return jdbc.query("""
-                SELECT c.id, c.name, c.category_type, COUNT(ic.item_id) AS item_count
-                FROM categories c
-                LEFT JOIN item_categories ic ON ic.category_id = c.id
-                GROUP BY c.id, c.name, c.category_type
-                ORDER BY c.name
-                """, (rs, rowNum) -> new Category(rs.getString("id"), rs.getString("name"),
-                rs.getString("category_type"), rs.getLong("item_count")));
+        return categoryRepository.findAllWithItemCount()
+                .stream()
+                .map(row -> new Category(
+                        row[0].toString(),
+                        (String) row[1],
+                        ((CategoryType) row[2]).name(),
+                        (Long) row[3]
+                ))
+                .toList();
     }
 
     @Transactional
@@ -38,18 +44,48 @@ public class CategoryService {
         String name = validatedName(nameValue);
         CategoryType type = validatedType(typeValue);
         Set<Long> itemIds = validatedItemIds(itemIdValues);
-        if (itemIds.isEmpty()) {
-            jdbc.update(INSERT_CATEGORY, name, type.name());
-            return;
+
+        var items = itemRepository.findAllById(itemIds);
+
+        if (items.size() != itemIds.size()) {
+            throw new ServiceException(
+                    ServiceException.Kind.INVALID_INPUT,
+                    "Одна из выбранных вещей больше не существует. Откройте форму заново."
+            );
         }
-        var key = new GeneratedKeyHolder();
-        jdbc.update(connection -> {
-            var statement = connection.prepareStatement(INSERT_CATEGORY, Statement.RETURN_GENERATED_KEYS);
-            statement.setString(1, name);
-            statement.setString(2, type.name());
-            return statement;
-        }, key);
-        insertItemLinks(key.getKey().longValue(), itemIds);
+
+        var category = new com.example.listThings.entity.Category();
+        category.setName(name);
+        category.setCategoryType(type);
+
+        try {
+            categoryRepository.saveAndFlush(category);
+        } catch (DataIntegrityViolationException exception) {
+            if (isDuplicateCategoryName(exception)) {
+                throw new ServiceException(
+                        ServiceException.Kind.DUPLICATE_NAME,
+                        "Категория с таким названием уже существует.",
+                        exception
+                );
+            }
+
+            throw exception;
+        }
+
+        for (var item : items) {
+            item.getCategories().add(category);
+            category.getItems().add(item);
+        }
+
+        try {
+            itemRepository.flush();
+        } catch (DataIntegrityViolationException exception) {
+            throw new ServiceException(
+                    ServiceException.Kind.INVALID_INPUT,
+                    "Одна из выбранных вещей больше не существует. Откройте форму заново.",
+                    exception
+            );
+        }
     }
 
     @Transactional
@@ -57,42 +93,97 @@ public class CategoryService {
         String name = validatedName(nameValue);
         CategoryType type = validatedType(typeValue);
         Set<Long> itemIds = validatedItemIds(itemIdValues);
-        String sql = "UPDATE categories SET name = ?, category_type = ? WHERE id = ?";
-        if (type != CategoryType.ACTIVITY) {
-            sql += " AND category_type <> 'ACTIVITY'";
+
+        var category = categoryRepository.findById(id)
+                .orElseThrow(() -> new ServiceException(
+                        ServiceException.Kind.NOT_FOUND,
+                        "Категория уже удалена или не существует."
+                ));
+
+        if (category.getCategoryType() == CategoryType.ACTIVITY
+                && type != CategoryType.ACTIVITY) {
+            throw new ServiceException(
+                    ServiceException.Kind.INVALID_INPUT,
+                    "Тип цели поездки изменить нельзя."
+            );
         }
-        int updated = jdbc.update(sql, name, type.name(), id);
-        if (updated == 0 && type != CategoryType.ACTIVITY && !jdbc.queryForList(
-                "SELECT id FROM categories WHERE id = ? AND category_type = 'ACTIVITY'", Long.class, id).isEmpty()) {
-            throw new ServiceException(ServiceException.Kind.INVALID_INPUT, "Тип цели поездки изменить нельзя.");
+
+        category.setName(name);
+        category.setCategoryType(type);
+
+        try {
+            categoryRepository.flush();
+        } catch (DataIntegrityViolationException exception) {
+            if (isDuplicateCategoryName(exception)) {
+                throw new ServiceException(
+                        ServiceException.Kind.DUPLICATE_NAME,
+                        "Категория с таким названием уже существует.",
+                        exception
+                );
+            }
+
+            throw exception;
         }
-        requireCategory(updated);
-        // Missing itemIds retains the existing links. An explicit empty list clears them.
+
         if (itemIdValues != null) {
-            jdbc.update("DELETE FROM item_categories WHERE category_id = ?", id);
-            insertItemLinks(id, itemIds);
+            var newItems = itemRepository.findAllById(itemIds);
+
+            if (newItems.size() != itemIds.size()) {
+                throw new ServiceException(
+                        ServiceException.Kind.INVALID_INPUT,
+                        "Одна из выбранных вещей больше не существует. Откройте форму заново."
+                );
+            }
+
+            var oldItems = itemRepository.findItemsByCategoryId(id);
+
+            for (var item : oldItems) {
+                if (!newItems.contains(item)) {
+                    item.getCategories().remove(category);
+                    category.getItems().remove(item);
+                }
+            }
+
+            for (var item : newItems) {
+                item.getCategories().add(category);
+                category.getItems().add(item);
+            }
+
+            try {
+                itemRepository.flush();
+            } catch (DataIntegrityViolationException exception) {
+                throw new ServiceException(
+                        ServiceException.Kind.INVALID_INPUT,
+                        "Одна из выбранных вещей больше не существует. Откройте форму заново.",
+                        exception
+                );
+            }
         }
     }
 
     @Transactional
     public void delete(long id) {
-        // fk_ic_category cascades to item_categories within this transaction.
-        requireCategory(jdbc.update("DELETE FROM categories WHERE id = ?", id));
+        var category = categoryRepository.findById(id)
+                .orElseThrow(() -> new ServiceException(
+                        ServiceException.Kind.NOT_FOUND,
+                        "Категория уже удалена или не существует."
+                ));
+
+        categoryRepository.delete(category);
     }
 
+    @Transactional(readOnly = true)
     public List<CatalogCategory> catalogCategories() {
-        return jdbc.query("""
-                SELECT id, name, category_type
-                FROM categories
-                ORDER BY name
-                """,
-                (rs, rowNum) -> new CatalogCategory(
-                        rs.getLong("id"),
-                        rs.getString("name"),
-                        rs.getString("category_type")
-                )
-        );
+        return categoryRepository.findAllByOrderByNameAsc()
+                .stream()
+                .map(category -> new CatalogCategory(
+                        category.getId(),
+                        category.getName(),
+                        category.getCategoryType().name()
+                ))
+                .toList();
     }
+
 
     private static Set<Long> validatedItemIds(List<String> values) {
         Set<Long> ids = new LinkedHashSet<>();
@@ -111,22 +202,6 @@ public class CategoryService {
             }
         }
         return ids;
-    }
-
-    private void insertItemLinks(long categoryId, Set<Long> itemIds) {
-        if (itemIds.isEmpty()) {
-            return;
-        }
-        List<Object[]> links = itemIds.stream()
-                .map(itemId -> new Object[]{itemId, categoryId})
-                .toList();
-        try {
-            // The foreign key validates each item when inserting its link.
-            jdbc.batchUpdate("INSERT INTO item_categories (item_id, category_id) VALUES (?, ?)", links);
-        } catch (DataIntegrityViolationException exception) {
-            throw new ServiceException(ServiceException.Kind.INVALID_INPUT,
-                    "Одна из выбранных вещей больше не существует. Откройте форму заново.", exception);
-        }
     }
 
     private static String validatedName(String value) {
@@ -149,19 +224,26 @@ public class CategoryService {
         }
     }
 
-    private static void requireCategory(int affectedRows) {
-        if (affectedRows == 0) {
-            throw new ServiceException(ServiceException.Kind.NOT_FOUND, "Категория уже удалена или не существует.");
-        }
-    }
-
-    private enum CategoryType {
-        UNIVERSAL, TRANSPORT, ACCOMMODATION, ACTIVITY
-    }
-
     public record Category(String id, String name, String type, long itemCount) {
     }
 
     public record CatalogCategory(long id, String name, String type) {
+    }
+
+    private boolean isDuplicateCategoryName(DataIntegrityViolationException exception) {
+        Throwable cause = exception;
+
+        while (cause != null) {
+            if (cause instanceof org.hibernate.exception.ConstraintViolationException violation) {
+                String constraint = violation.getConstraintName();
+
+                return "uq_categories_name".equals(constraint)
+                        || "categories.uq_categories_name".equals(constraint);
+            }
+
+            cause = cause.getCause();
+        }
+
+        return false;
     }
 }

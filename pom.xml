@@ -30,11 +30,6 @@
 		<java.version>25</java.version>
 	</properties>
 	<dependencies>
-		<!-- Работа с базой данных через JDBC -->
-		<dependency>
-			<groupId>org.springframework.boot</groupId>
-			<artifactId>spring-boot-starter-jdbc</artifactId>
-		</dependency>
 		<!-- Spring Data JPA -->
 		<dependency>
 			<groupId>org.springframework.boot</groupId>

@@ -4,7 +4,6 @@ import com.example.listThings.entity.CategoryType;
 import com.example.listThings.repository.CategoryRepository;
 import com.example.listThings.repository.ItemRepository;
 import org.springframework.dao.DataIntegrityViolationException;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -19,10 +18,8 @@ public class ItemService {
     private final CategoryRepository categoryRepository;
 
     public ItemService(
-            JdbcTemplate jdbc,
             ItemRepository itemRepository,
-            CategoryRepository categoryRepository
-    ) {
+            CategoryRepository categoryRepository) {
         this.itemRepository = itemRepository;
         this.categoryRepository = categoryRepository;
     }
