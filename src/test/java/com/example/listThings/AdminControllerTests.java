@@ -1,5 +1,9 @@
 package com.example.listThings;
 
+import com.example.listThings.entity.Category;
+import com.example.listThings.entity.Item;
+import com.example.listThings.repository.CategoryRepository;
+import com.example.listThings.repository.ItemRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -9,50 +13,42 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.dao.DataIntegrityViolationException;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.MediaType;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.core.PreparedStatementCreator;
-import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 
-import java.util.Arrays;
 import java.util.List;
-import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import com.example.listThings.entity.CategoryType;
+import com.example.listThings.service.ItemService;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyList;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.inOrder;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.verifyNoMoreInteractions;
-import static org.mockito.Mockito.when;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @SpringBootTest
 @AutoConfigureMockMvc
 class AdminControllerTests {
 
     private static final String ITEMS = "/api/admin/items";
-    private static final String INSERT_LINK = "INSERT INTO item_categories (item_id, category_id) VALUES (?, ?)";
-    private static final String UPDATE_NAME = "UPDATE items SET name = ? WHERE id = ?";
-    private static final String DELETE_LINKS = "DELETE FROM item_categories WHERE item_id = ?";
 
     @Autowired
     private MockMvc mvc;
 
+    @Autowired
+    private ItemService itemService;
+
     @MockitoBean
-    private JdbcTemplate jdbc;
+    private ItemRepository itemRepository;
+
+    @MockitoBean
+    private CategoryRepository categoryRepository;
 
     @MockitoBean
     private PlatformTransactionManager transactions;
@@ -66,34 +62,58 @@ class AdminControllerTests {
 
     @Test
     void createsItemWithMultipleCategoriesAndDeduplicatesLinks() throws Exception {
-        stubGeneratedId();
+        Category first = new Category();
+        first.setId(2L);
+
+        Category second = new Category();
+        second.setId(7L);
+
+        when(categoryRepository.findAllById(Set.of(2L, 7L)))
+                .thenReturn(List.of(first, second));
+
+        when(itemRepository.saveAndFlush(any(Item.class)))
+                .thenAnswer(invocation -> {
+                    Item item = invocation.getArgument(0);
+                    item.setId(42L);
+                    return item;
+                });
 
         mvc.perform(post(ITEMS).contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"name":"Travel adapter","categoryIds":["2","7","2"]}
-                                """))
+                            {"name":"Travel adapter","categoryIds":["2","7","2"]}
+                            """))
                 .andExpect(status().isCreated())
                 .andExpect(header().string("Location", ITEMS + "/42"));
 
-        verify(jdbc).batchUpdate(eq(INSERT_LINK), ArgumentMatchers.<List<Object[]>>argThat(links ->
-                links.size() == 2
-                        && Arrays.equals(links.get(0), new Object[]{42L, 2L})
-                        && Arrays.equals(links.get(1), new Object[]{42L, 7L})));
+        verify(categoryRepository).findAllById(Set.of(2L, 7L));
+
+        verify(itemRepository).saveAndFlush(
+                ArgumentMatchers.<Item>argThat(item ->
+                        item.getCategories().size() == 2
+                                && item.getCategories().containsAll(List.of(first, second))
+                )
+        );
+
+        verify(itemRepository).flush();
         verify(transactions).commit(transaction);
     }
 
     @Test
     void createsItemWithoutCategories() throws Exception {
-        stubGeneratedId();
+        when(itemRepository.saveAndFlush(any(Item.class)))
+                .thenAnswer(invocation -> {
+                    Item item = invocation.getArgument(0);
+                    item.setId(42L);
+                    return item;
+                });
 
         mvc.perform(post(ITEMS).contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"name":"Umbrella","categoryIds":[]}
-                                """))
+                            {"name":"Umbrella","categoryIds":[]}
+                            """))
                 .andExpect(status().isCreated());
 
-        verify(jdbc).update(any(PreparedStatementCreator.class), any(KeyHolder.class));
-        verifyNoMoreInteractions(jdbc);
+        verify(itemRepository).saveAndFlush(any(Item.class));
         verify(transactions).commit(transaction);
     }
 
@@ -109,7 +129,7 @@ class AdminControllerTests {
         mvc.perform(put(ITEMS + "/42").contentType(MediaType.APPLICATION_JSON).content(body))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.detail").value("Введите название вещи."));
-        verifyNoInteractions(jdbc);
+        verifyNoInteractions(itemRepository, categoryRepository);
     }
 
     @Test
@@ -118,7 +138,7 @@ class AdminControllerTests {
                         .content("{\"name\":\"" + "a".repeat(256) + "\"}"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.detail").value("Название должно содержать не более 255 символов."));
-        verifyNoInteractions(jdbc);
+        verifyNoInteractions(itemRepository, categoryRepository);
     }
 
     @Test
@@ -129,31 +149,57 @@ class AdminControllerTests {
                                 """))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.detail").value("Указана недопустимая категория."));
-        verifyNoInteractions(jdbc);
+        verifyNoInteractions(itemRepository, categoryRepository);
     }
 
     @Test
     void rollsBackItemWhenCategoryLinkFails() throws Exception {
-        stubGeneratedId();
-        when(jdbc.batchUpdate(eq(INSERT_LINK), anyList()))
-                .thenThrow(new DataIntegrityViolationException("foreign key"));
+        Category first = new Category();
+        first.setId(2L);
+
+        Category second = new Category();
+        second.setId(999L);
+
+        when(categoryRepository.findAllById(Set.of(2L, 999L)))
+                .thenReturn(List.of(first, second));
+
+        when(itemRepository.saveAndFlush(any(Item.class)))
+                .thenAnswer(invocation -> {
+                    Item item = invocation.getArgument(0);
+                    item.setId(42L);
+                    return item;
+                });
+
+        org.mockito.Mockito.doThrow(
+                new DataIntegrityViolationException("foreign key")
+        ).when(itemRepository).flush();
 
         mvc.perform(post(ITEMS).contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"name":"Umbrella","categoryIds":["2","999"]}
-                                """))
+                            {"name":"Umbrella","categoryIds":["2","999"]}
+                            """))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.detail").value("Одна из выбранных категорий больше не существует."));
 
+        verify(itemRepository).saveAndFlush(any(Item.class));
+        verify(itemRepository).flush();
         verify(transactions).rollback(transaction);
     }
 
     @Test
     void rejectsDuplicateNameOnCreateAndRename() throws Exception {
-        when(jdbc.update(any(PreparedStatementCreator.class), any(KeyHolder.class)))
-                .thenThrow(new DuplicateKeyException("unique name"));
-        when(jdbc.update("UPDATE items SET name = ? WHERE id = ?", "Umbrella", 42L))
-                .thenThrow(new DuplicateKeyException("unique name"));
+        when(itemRepository.saveAndFlush(any(Item.class)))
+                .thenThrow(new DataIntegrityViolationException("unique name"));
+        Item item = new Item();
+        item.setId(42L);
+        item.setName("Old name");
+
+        when(itemRepository.findById(42L))
+                .thenReturn(Optional.of(item));
+
+        org.mockito.Mockito.doThrow(
+                new DataIntegrityViolationException("unique name")
+        ).when(itemRepository).flush();
         String body = """
                 {"name":"Umbrella"}
                 """;
@@ -168,84 +214,148 @@ class AdminControllerTests {
 
     @Test
     void trimsAndUpdatesNameWithoutChangingCategories() throws Exception {
-        String sql = "UPDATE items SET name = ? WHERE id = ?";
-        when(jdbc.update(sql, "New name", 42L)).thenReturn(1);
+        Item item = new Item();
+        item.setId(42L);
+        item.setName("Old name");
+
+        Category category = new Category();
+        category.setId(2L);
+        item.getCategories().add(category);
+
+        when(itemRepository.findById(42L))
+                .thenReturn(Optional.of(item));
 
         mvc.perform(put(ITEMS + "/42").contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"name":"  New name  "}
-                                """))
+                            {"name":"  New name  "}
+                            """))
                 .andExpect(status().isNoContent());
 
-        verify(jdbc).update(sql, "New name", 42L);
-        verifyNoMoreInteractions(jdbc);
+        assertEquals("New name", item.getName());
+        assertEquals(Set.of(category), item.getCategories());
+
+        verify(itemRepository).flush();
+        verifyNoInteractions(categoryRepository);
+        verify(transactions).commit(transaction);
     }
 
     @Test
     void replacesExistingLinksWithSelectedCategoriesAndDeduplicatesThem() throws Exception {
-        when(jdbc.update(UPDATE_NAME, "New name", 42L)).thenReturn(1);
+        Item item = new Item();
+        item.setId(42L);
+        item.setName("Old name");
+
+        Category oldCategory = new Category();
+        oldCategory.setId(1L);
+        item.getCategories().add(oldCategory);
+
+        Category first = new Category();
+        first.setId(2L);
+
+        Category second = new Category();
+        second.setId(7L);
+
+        when(itemRepository.findById(42L))
+                .thenReturn(Optional.of(item));
+
+        when(categoryRepository.findAllById(Set.of(2L, 7L)))
+                .thenReturn(List.of(first, second));
 
         mvc.perform(put(ITEMS + "/42").contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"name":"New name","categoryIds":["2","7","2"]}
-                                """))
+                            {"name":"New name","categoryIds":["2","7","2"]}
+                            """))
                 .andExpect(status().isNoContent());
 
-        var order = inOrder(jdbc, transactions);
-        order.verify(jdbc).update(UPDATE_NAME, "New name", 42L);
-        order.verify(jdbc).update(DELETE_LINKS, 42L);
-        order.verify(jdbc).batchUpdate(eq(INSERT_LINK), ArgumentMatchers.<List<Object[]>>argThat(links ->
-                links.size() == 2
-                        && Arrays.equals(links.get(0), new Object[]{42L, 2L})
-                        && Arrays.equals(links.get(1), new Object[]{42L, 7L})));
-        order.verify(transactions).commit(transaction);
+        assertEquals("New name", item.getName());
+        assertEquals(Set.of(first, second), item.getCategories());
+
+        verify(categoryRepository).findAllById(Set.of(2L, 7L));
+        verify(itemRepository, org.mockito.Mockito.times(2)).flush();
+        verify(transactions).commit(transaction);
     }
 
     @Test
     void clearsAllLinksForAnEmptySelection() throws Exception {
-        when(jdbc.update(UPDATE_NAME, "Umbrella", 42L)).thenReturn(1);
+        Item item = new Item();
+        item.setId(42L);
+        item.setName("Old name");
+
+        Category category = new Category();
+        category.setId(2L);
+        item.getCategories().add(category);
+
+        when(itemRepository.findById(42L))
+                .thenReturn(Optional.of(item));
+
+        when(categoryRepository.findAllById(Set.of()))
+                .thenReturn(List.of());
 
         mvc.perform(put(ITEMS + "/42").contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"name":"Umbrella","categoryIds":[]}
-                                """))
+                            {"name":"Umbrella","categoryIds":[]}
+                            """))
                 .andExpect(status().isNoContent());
 
-        verify(jdbc).update(UPDATE_NAME, "Umbrella", 42L);
-        verify(jdbc).update(DELETE_LINKS, 42L);
-        verifyNoMoreInteractions(jdbc);
+        assertEquals("Umbrella", item.getName());
+        assertEquals(Set.of(), item.getCategories());
+
+        verify(itemRepository, org.mockito.Mockito.times(2)).flush();
         verify(transactions).commit(transaction);
     }
 
     @Test
     void rollsBackNameAndLinkChangesWhenASelectedCategoryDoesNotExist() throws Exception {
-        when(jdbc.update(UPDATE_NAME, "New name", 42L)).thenReturn(1);
-        when(jdbc.batchUpdate(eq(INSERT_LINK), anyList()))
-                .thenThrow(new DataIntegrityViolationException("foreign key"));
+        Item item = new Item();
+        item.setId(42L);
+        item.setName("Old name");
+
+        Category oldCategory = new Category();
+        oldCategory.setId(1L);
+        item.getCategories().add(oldCategory);
+
+        Category category = new Category();
+        category.setId(2L);
+
+        when(itemRepository.findById(42L))
+                .thenReturn(Optional.of(item));
+
+        when(categoryRepository.findAllById(Set.of(2L, 999L)))
+                .thenReturn(List.of(category));
 
         mvc.perform(put(ITEMS + "/42").contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"name":"New name","categoryIds":["2","999"]}
-                                """))
+                            {"name":"New name","categoryIds":["2","999"]}
+                            """))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.detail").value("Одна из выбранных категорий больше не существует."));
 
-        var order = inOrder(jdbc, transactions);
-        order.verify(jdbc).update(UPDATE_NAME, "New name", 42L);
-        order.verify(jdbc).update(DELETE_LINKS, 42L);
-        order.verify(jdbc).batchUpdate(eq(INSERT_LINK), anyList());
-        order.verify(transactions).rollback(transaction);
+        assertEquals(Set.of(oldCategory), item.getCategories());
+
+        verify(itemRepository).flush();
+        verify(transactions).rollback(transaction);
     }
 
     @Test
-    void deletesOnlyTheItemThroughTheCascadingForeignKey() throws Exception {
-        String sql = "DELETE FROM items WHERE id = ?";
-        when(jdbc.update(sql, 42L)).thenReturn(1);
+    void deletesOnlyTheItem() throws Exception {
+        Item item = new Item();
+        item.setId(42L);
+        item.setName("Umbrella");
 
-        mvc.perform(delete(ITEMS + "/42")).andExpect(status().isNoContent());
+        Category category = new Category();
+        category.setId(2L);
+        item.getCategories().add(category);
 
-        verify(jdbc).update(sql, 42L);
-        verifyNoMoreInteractions(jdbc);
+        when(itemRepository.findById(42L))
+                .thenReturn(Optional.of(item));
+
+        mvc.perform(delete(ITEMS + "/42"))
+                .andExpect(status().isNoContent());
+
+        verify(itemRepository).findById(42L);
+        verify(itemRepository).delete(item);
+        verifyNoInteractions(categoryRepository);
+        verify(transactions).commit(transaction);
     }
 
     @ParameterizedTest
@@ -260,12 +370,67 @@ class AdminControllerTests {
                 .andExpect(jsonPath("$.detail").value("Вещь уже удалена или не существует."));
     }
 
-    private void stubGeneratedId() {
-        when(jdbc.update(any(PreparedStatementCreator.class), any(KeyHolder.class)))
-                .thenAnswer(invocation -> {
-                    KeyHolder key = invocation.getArgument(1);
-                    key.getKeyList().add(Map.of("id", 42L));
-                    return 1;
-                });
+    @Test
+    void returnsUniversalItemsWhenCategoryIdsAreNull() {
+        Item item = new Item();
+        item.setId(42L);
+        item.setName("Umbrella");
+
+        when(itemRepository.findItemsByCategoryType(CategoryType.UNIVERSAL))
+                .thenReturn(List.of(item));
+
+        var result = itemService.packingItems(null);
+
+        assertEquals(1, result.size());
+        assertEquals(42L, result.getFirst().id());
+        assertEquals("Umbrella", result.getFirst().name());
+
+        verify(itemRepository)
+                .findItemsByCategoryType(CategoryType.UNIVERSAL);
+    }
+    @Test
+    void returnsUniversalItemsWhenCategoryIdsAreEmpty() {
+        Item item = new Item();
+        item.setId(42L);
+        item.setName("Umbrella");
+
+        when(itemRepository.findItemsByCategoryType(CategoryType.UNIVERSAL))
+                .thenReturn(List.of(item));
+
+        var result = itemService.packingItems(List.of());
+
+        assertEquals(1, result.size());
+        assertEquals(42L, result.getFirst().id());
+        assertEquals("Umbrella", result.getFirst().name());
+
+        verify(itemRepository)
+                .findItemsByCategoryType(CategoryType.UNIVERSAL);
+    }
+    @Test
+    void returnsPackingItemsWhenCategoriesAreSelected() {
+        Item first = new Item();
+        first.setId(42L);
+        first.setName("Passport");
+
+        Item second = new Item();
+        second.setId(43L);
+        second.setName("Travel adapter");
+
+        when(itemRepository.findPackingItems(
+                CategoryType.UNIVERSAL, List.of(2L, 7L)))
+                .thenReturn(List.of(first, second));
+
+        var result = itemService.packingItems(List.of(2L, 7L));
+
+        assertEquals(2, result.size());
+        assertEquals(42L, result.get(0).id());
+        assertEquals("Passport", result.get(0).name());
+        assertEquals(43L, result.get(1).id());
+        assertEquals("Travel adapter", result.get(1).name());
+
+        verify(itemRepository)
+                .findPackingItems(CategoryType.UNIVERSAL, List.of(2L, 7L));
+
+        verifyNoMoreInteractions(itemRepository);
     }
 }
